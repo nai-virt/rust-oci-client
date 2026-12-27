@@ -11,7 +11,7 @@ use tokio::sync::RwLock;
 use tower::{Service, ServiceExt};
 use tracing::warn;
 
-use self::{request::RequestBuilder, uploads::PUSH_CHUNK_MAX_SIZE};
+use self::{request::RequestBuilder, uploads::DEFAULT_PUSH_CHUNK_SIZE};
 use crate::{
     errors::*,
     secrets::RegistryAuth,
@@ -74,7 +74,7 @@ impl Default for Client {
             auth_store: Arc::default(),
             tokens: TokenCache::new(DEFAULT_TOKEN_EXPIRATION_SECS),
             transport: transport::default_transport(),
-            push_chunk_size: PUSH_CHUNK_MAX_SIZE,
+            push_chunk_size: DEFAULT_PUSH_CHUNK_SIZE,
         }
     }
 }
@@ -121,7 +121,7 @@ impl TryFrom<ClientConfig> for Client {
             auth_store: Arc::default(),
             tokens: TokenCache::new(default_token_expiration_secs),
             transport,
-            push_chunk_size: PUSH_CHUNK_MAX_SIZE,
+            push_chunk_size: DEFAULT_PUSH_CHUNK_SIZE,
         })
     }
 }
@@ -135,7 +135,7 @@ impl Client {
             warn!("Creating client with default configuration");
             Self {
                 tokens: TokenCache::new(default_token_expiration_secs),
-                push_chunk_size: PUSH_CHUNK_MAX_SIZE,
+                push_chunk_size: DEFAULT_PUSH_CHUNK_SIZE,
                 ..Default::default()
             }
         })
@@ -191,7 +191,7 @@ impl Client {
             auth_store: Arc::default(),
             tokens: TokenCache::new(default_token_expiration_secs),
             transport: tower::util::BoxCloneSyncService::new(transport.map_err(Into::into)),
-            push_chunk_size: PUSH_CHUNK_MAX_SIZE,
+            push_chunk_size: DEFAULT_PUSH_CHUNK_SIZE,
         }
     }
 
@@ -200,15 +200,10 @@ impl Client {
         RequestBuilder::from_client(self, method, url)
     }
 
-    /// Sets the maximum size of one chunk when the client pushes a blob
-    /// in chunks.
-    ///
-    /// This method is `pub(crate)`. The blocking client and the tests use
-    /// it to change the chunk size. Applications do not need a public
-    /// setter for this.
-    #[cfg(test)]
-    pub(crate) fn set_push_chunk_size(&mut self, size: usize) {
-        self.push_chunk_size = size;
+    /// Set the preferred PATCH size in bytes (default 4 MiB). A registry
+    /// can request a larger minimum for an individual upload.
+    pub fn set_push_chunk_size(&mut self, size: std::num::NonZeroUsize) {
+        self.push_chunk_size = size.get();
     }
 }
 

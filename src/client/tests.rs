@@ -197,6 +197,7 @@ impl TestClient {
     }
 
     fn set_push_chunk_size(&mut self, size: usize) {
+        let size = size.try_into().unwrap();
         match self {
             TestClient::Async(c) => c.set_push_chunk_size(size),
             #[cfg(feature = "blocking")]
@@ -550,7 +551,10 @@ impl TestClient {
         )
     }
 
-    async fn begin_push_chunked_session(&self, image: &Reference) -> crate::errors::Result<String> {
+    async fn begin_push_chunked_session(
+        &self,
+        image: &Reference,
+    ) -> crate::errors::Result<(String, usize)> {
         let image = image.clone();
         dispatch!(self, |c| c.begin_push_chunked_session(&image), |b| b
             .begin_push_chunked_session(&image))
@@ -669,7 +673,9 @@ fn chunk_accepted_response() -> http::Response<transport::Body> {
 /// `201 Created`, so a push through it reaches completion. It
 /// records the body size of every `PATCH` request it receives, in
 /// order, in the returned list.
-fn push_chunk_recording_transport() -> (
+fn push_chunk_recording_transport(
+    minimum: Option<usize>,
+) -> (
     impl Service<
             transport::Request,
             Response = transport::Response,
@@ -694,7 +700,15 @@ fn push_chunk_recording_transport() -> (
                     recorded.lock().unwrap().push(body.len());
                     chunk_accepted_response()
                 }
-                Method::POST => chunk_accepted_response(),
+                Method::POST => {
+                    let mut response = chunk_accepted_response();
+                    if let Some(n) = minimum {
+                        response
+                            .headers_mut()
+                            .insert("oci-chunk-min-length", n.into());
+                    }
+                    response
+                }
                 Method::PUT => http::Response::builder()
                     .status(StatusCode::CREATED)
                     .header(

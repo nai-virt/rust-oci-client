@@ -139,6 +139,11 @@ impl TryFrom<ClientConfig> for Client {
 }
 
 impl Client {
+    /// Set the preferred PATCH size, as in [`crate::Client::set_push_chunk_size`].
+    pub fn set_push_chunk_size(&mut self, size: std::num::NonZeroUsize) {
+        self.inner.set_push_chunk_size(size);
+    }
+
     /// Create a new client with the supplied config
     pub fn new(config: ClientConfig) -> Self {
         Self {
@@ -708,10 +713,6 @@ impl Client {
         self.block_on(async move { inner.tokens.get(&reference, op).await })
     }
 
-    pub(crate) fn set_push_chunk_size(&mut self, size: usize) {
-        self.inner.set_push_chunk_size(size);
-    }
-
     pub(crate) fn pull_image_manifest_stored_auth(
         &self,
         image: &Reference,
@@ -735,7 +736,7 @@ impl Client {
         self.block_on(async move { inner.push_blob_chunked(&image, data, &digest).await })
     }
 
-    pub(crate) fn begin_push_chunked_session(&self, image: &Reference) -> Result<String> {
+    pub(crate) fn begin_push_chunked_session(&self, image: &Reference) -> Result<(String, usize)> {
         let (image, inner) = (image.clone(), self.inner.clone());
         self.block_on(async move { inner.begin_push_chunked_session(&image).await })
     }

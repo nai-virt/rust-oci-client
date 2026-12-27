@@ -2,6 +2,41 @@
 
 use super::*;
 
+#[tokio::test]
+async fn registry_chunk_minimum_applies_to_buffered_and_streamed_uploads() {
+    let (service, sizes) = push_chunk_recording_transport(Some(5));
+    let mut client = Client::new_with_transport(Default::default(), service);
+    client.set_push_chunk_size(3.try_into().unwrap());
+    let image = Reference::try_from("registry.example/repo:latest").unwrap();
+    let data = Bytes::from_static(b"abcdefg");
+    let digest = sha256_digest(&data);
+    client
+        .push_blob(&image, data.clone(), &digest)
+        .await
+        .unwrap();
+    let pieces = futures_util::stream::iter([Ok(data.slice(..3)), Ok(data.slice(3..))]);
+    client
+        .push_blob_stream(&image, pieces, &digest, None)
+        .await
+        .unwrap();
+    assert_eq!(*sizes.lock().unwrap(), [5, 2, 5, 2]);
+}
+
+#[tokio::test]
+async fn excessive_registry_chunk_minimum_is_rejected_before_buffering() {
+    let (service, sizes) = push_chunk_recording_transport(Some(usize::MAX));
+    let client = Client::new_with_transport(Default::default(), service);
+    let image = Reference::try_from("registry.example/repo:latest").unwrap();
+    let result = client
+        .push_blob_stream_chunked(&image, futures_util::stream::empty())
+        .await;
+    assert!(matches!(
+        result,
+        Err(OciDistributionError::SpecViolationError(_))
+    ));
+    assert!(sizes.lock().unwrap().is_empty());
+}
+
 /// `push_stream_chunks` combines small or uneven input chunks into
 /// batches of `push_chunk_size` bytes, instead of sending one PATCH
 /// request per input chunk. A caller can hand it chunks this
@@ -19,7 +54,7 @@ async fn push_stream_chunks_combines_small_input_chunks(#[case] kind: ClientKind
     let data: Vec<u8> = pieces.iter().flatten().copied().collect();
     let digest = sha256_digest(&data);
 
-    let (service, patch_sizes) = push_chunk_recording_transport();
+    let (service, patch_sizes) = push_chunk_recording_transport(None);
     let mut client = TestClient::new_with_transport(
         kind,
         ClientConfig {
@@ -56,7 +91,7 @@ async fn push_stream_chunks_chunked_api_combines_small_input_chunks(#[case] kind
     let data: Vec<u8> = pieces.iter().flatten().copied().collect();
     let expected_digest = sha256_digest(&data);
 
-    let (service, patch_sizes) = push_chunk_recording_transport();
+    let (service, patch_sizes) = push_chunk_recording_transport(None);
     let mut client = TestClient::new_with_transport(
         kind,
         ClientConfig {
@@ -109,7 +144,7 @@ async fn can_push_chunk(#[case] kind: ClientKind) {
         .await
         .expect("result from auth request");
 
-    let location = c
+    let (location, _) = c
         .begin_push_chunked_session(&image)
         .await
         .expect("failed to begin push session");

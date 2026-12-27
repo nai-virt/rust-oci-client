@@ -14,8 +14,9 @@ use url::Url;
 use super::{types::PushBlobStreamChunkedResponse, Client};
 use crate::{digest::Digester, errors::*, token_cache::RegistryOperation, transport, Reference};
 
-/// Maximum size of a single chunk when pushing a blob in chunks
-pub(super) const PUSH_CHUNK_MAX_SIZE: usize = 4096 * 1024;
+pub(super) const DEFAULT_PUSH_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+// Bound how much buffering an untrusted registry can request per upload.
+const MAX_REGISTRY_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
 /// How the client sends a blob. [`Client::push_mode`] selects it from
 /// the client configuration.
@@ -83,13 +84,12 @@ impl Client {
         blob_data: impl Into<bytes::Bytes>,
         blob_digest: &str,
     ) -> Result<String> {
-        let mut location = self.begin_push_chunked_session(image).await?;
+        let (mut location, chunk_size) = self.begin_push_chunked_session(image).await?;
         let mut start: usize = 0;
 
         let mut blob_data: bytes::Bytes = blob_data.into();
         while !blob_data.is_empty() {
-            let chunk_size = self.push_chunk_size.min(blob_data.len());
-            let chunk = blob_data.split_to(chunk_size);
+            let chunk = blob_data.split_to(chunk_size.min(blob_data.len()));
             (location, start) = self.push_chunk(&location, image, chunk, start).await?;
         }
         self.end_push_chunked_session(&location, image, blob_digest)
@@ -159,9 +159,8 @@ impl Client {
                 .await;
         }
 
-        let location = self.begin_push_chunked_session(image).await?;
         let (location, _size) = self
-            .push_stream_chunks(location, image, blob_data_stream, |_| {})
+            .push_stream_chunks(image, blob_data_stream, |_| {})
             .await?;
         self.end_push_chunked_session(&location, image, blob_digest)
             .await
@@ -191,13 +190,9 @@ impl Client {
             );
         }
 
-        let location = self.begin_push_chunked_session(image).await?;
-
         let mut digester = Digester::Sha256(sha2::Sha256::new());
         let (location, size) = self
-            .push_stream_chunks(location, image, blob_data_stream, |chunk| {
-                digester.update(chunk)
-            })
+            .push_stream_chunks(image, blob_data_stream, |chunk| digester.update(chunk))
             .await?;
 
         if size == 0 {
@@ -241,8 +236,11 @@ impl Client {
 
     /// Begins a session to push an image to registry as a series of chunks
     ///
-    /// Returns URL with session UUID
-    pub(crate) async fn begin_push_chunked_session(&self, image: &Reference) -> Result<String> {
+    /// Returns the session URL and the negotiated PATCH size.
+    pub(crate) async fn begin_push_chunked_session(
+        &self,
+        image: &Reference,
+    ) -> Result<(String, usize)> {
         let url = &self.config.to_v2_blob_upload_url(image);
         debug!(?url, "begin_push_session");
         let res = self
@@ -253,9 +251,25 @@ impl Client {
             .send()
             .await?;
 
-        // OCI spec requires the status code be 202 Accepted to successfully begin the push process
-        self.extract_location_header(image, res, url, &StatusCode::ACCEPTED)
-            .await
+        let minimum = res.headers().get("oci-chunk-min-length").cloned();
+        let location = self
+            .extract_location_header(image, res, url, &StatusCode::ACCEPTED)
+            .await?;
+        let mut size = self.push_chunk_size;
+        if let Some(value) = minimum {
+            let min = value
+                .to_str()
+                .ok()
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|&n| n <= MAX_REGISTRY_CHUNK_SIZE.max(size))
+                .ok_or_else(|| {
+                    OciDistributionError::SpecViolationError(
+                        "Invalid or excessive OCI-Chunk-Min-Length".into(),
+                    )
+                })?;
+            size = size.max(min);
+        }
+        Ok((location, size))
     }
 
     /// Closes the chunked push session
@@ -395,34 +409,33 @@ impl Client {
         ))
     }
 
-    /// Sends `stream` to an already-open chunked upload session as a series of PATCH requests.
+    /// Opens an upload and sends `stream` as a series of PATCH requests.
     ///
     /// `on_chunk` is invoked with each chunk right before it is sent, allowing callers to
     /// incrementally compute a digest or otherwise observe the data without buffering it.
     ///
     /// `stream` can hand this function chunks of any size, for example the small, uneven
     /// pieces a [`std::io::Read`] with short reads produces. This function combines them
-    /// into `self.push_chunk_size` batches before it sends each one, so the number of PATCH
+    /// into `chunk_size` batches before it sends each one, so the number of PATCH
     /// requests tracks the blob size, not how finely the input arrived. It still splits a
-    /// stream item bigger than `self.push_chunk_size` into more than one PATCH. At most one
+    /// stream item bigger than `chunk_size` into more than one PATCH. At most one
     /// batch's worth of bytes sits in memory beyond what `stream` itself buffers.
     ///
     /// Returns the upload location to use for the final commit request, alongside the total
     /// number of bytes sent.
     async fn push_stream_chunks(
         &self,
-        location: String,
         image: &Reference,
         blob_data_stream: impl Stream<Item = Result<bytes::Bytes>> + Send + 'static,
         mut on_chunk: impl FnMut(&bytes::Bytes),
     ) -> Result<(String, u64)> {
-        let mut location = location;
+        let (mut location, chunk_size) = self.begin_push_chunked_session(image).await?;
         let mut range_start = 0;
         let mut size = 0u64;
         // Bytes carried over from an earlier, smaller stream item,
         // until there are enough of them for a full chunk. Usually
         // stays empty: most callers already hand this function items
-        // of `push_chunk_size` or more.
+        // of `chunk_size` or more.
         let mut pending = bytes::BytesMut::new();
 
         let mut blob_data_stream = pin!(blob_data_stream);
@@ -434,11 +447,11 @@ impl Client {
             }
 
             // Send leftovers from the previous stream item first, if any. This is the only place
-            // where `pending` is used, so it never grows beyond `push_chunk_size`.
+            // where `pending` is used, so it never grows beyond `chunk_size`.
             if !pending.is_empty() {
-                let take = (self.push_chunk_size - pending.len()).min(blob_data.len());
+                let take = (chunk_size - pending.len()).min(blob_data.len());
                 pending.extend_from_slice(&blob_data.split_to(take));
-                if pending.len() < self.push_chunk_size {
+                if pending.len() < chunk_size {
                     continue;
                 }
                 let chunk = pending.split().freeze();
@@ -450,10 +463,10 @@ impl Client {
             }
 
             // Now send as many full chunks as we can from the current stream item. If the stream item is
-            // larger than `push_chunk_size`, this will send multiple PATCH requests, each with a full chunk.
-            // If the stream item is smaller than `push_chunk_size`, it will be carried over to the next iteration.
-            while blob_data.len() >= self.push_chunk_size {
-                let chunk = blob_data.split_to(self.push_chunk_size);
+            // larger than `chunk_size`, this will send multiple PATCH requests, each with a full chunk.
+            // If the stream item is smaller than `chunk_size`, it will be carried over to the next iteration.
+            while blob_data.len() >= chunk_size {
+                let chunk = blob_data.split_to(chunk_size);
                 size += chunk.len() as u64;
                 on_chunk(&chunk);
                 (location, range_start) = self
