@@ -76,6 +76,9 @@ pub enum OciDistributionError {
         /// Request URL
         url: String,
     },
+    /// The registry returned an inconsistent or unsolicited partial blob.
+    #[error("Invalid Content-Range in blob response")]
+    InvalidContentRange,
     /// Registry didn't return a Digest object
     #[error("Registry did not return a digest header")]
     RegistryNoDigestError,

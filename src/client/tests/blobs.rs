@@ -243,3 +243,51 @@ async fn test_blob_exists(#[case] kind: ClientKind) {
         .await
         .expect("failed to check blob existence"));
 }
+
+#[rstest]
+#[case::capped(Some("bytes 4-5/10"), None, Some(Some(10)))]
+#[case::unknown_total(Some("bytes 4-5/*"), Some(2), Some(None))]
+#[case::missing(None, None, None)]
+#[case::wrong_start(Some("bytes 3-4/10"), None, None)]
+#[case::past_request(Some("bytes 4-8/10"), None, None)]
+#[case::past_total(Some("bytes 4-5/5"), None, None)]
+#[case::reversed(Some("bytes 4-3/10"), None, None)]
+#[case::wrong_length(Some("bytes 4-5/10"), Some(3), None)]
+#[case::malformed(Some("bytes 4-bad/10"), None, None)]
+#[tokio::test]
+async fn validate_partial_blob(
+    #[case] range: Option<&'static str>,
+    #[case] length: Option<u64>,
+    #[case] expected: Option<Option<u64>>,
+) {
+    let service = tower::service_fn(move |request: transport::Request| async move {
+        let mut response = http::Response::builder().status(StatusCode::NOT_FOUND);
+        if request.headers().contains_key("range") {
+            assert_eq!(request.headers()["range"], "bytes=4-7");
+            response = response.status(StatusCode::PARTIAL_CONTENT);
+            if let Some(value) = range {
+                response = response.header("content-range", value);
+            }
+            if let Some(value) = length {
+                response = response.header("content-length", value);
+            }
+        }
+        let body = transport::stream_body(futures_util::stream::iter([Ok::<_, Infallible>(
+            Bytes::from_static(b"ab"),
+        )]));
+        Ok::<_, Infallible>(response.body(body).unwrap())
+    });
+    let client = Client::new_with_transport(Default::default(), service);
+    let image = Reference::try_from("registry.example/repo:latest").unwrap();
+    let result = client
+        .pull_blob_stream_partial(&image, sha256_digest(b"abcdefghij").as_str(), 4, Some(4))
+        .await;
+    match (expected, result) {
+        (Some(total), Ok(BlobResponse::Partial(stream))) => {
+            assert_eq!(stream.content_length, Some(2));
+            assert_eq!(stream.total_size, total);
+        }
+        (None, Err(OciDistributionError::InvalidContentRange)) => {}
+        _ => panic!("unexpected result for {range:?}"),
+    }
+}

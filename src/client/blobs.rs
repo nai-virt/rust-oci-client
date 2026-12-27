@@ -3,7 +3,10 @@
 use std::{pin::pin, task::Poll};
 
 use futures_util::stream::{BoxStream, Stream, StreamExt, TryStreamExt};
-use http::{header::RANGE, Method, StatusCode};
+use http::{
+    header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE},
+    Method, StatusCode,
+};
 use http_body::Body as _;
 use http_body_util::BodyExt;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -35,9 +38,12 @@ impl RequestBuilder<'_> {
 /// Stream response of a blob with optional content length if available
 pub struct SizedStream {
     /// The length of the stream, taken from the body of the response or from
-    /// the `Content-Length` header. If the client cannot find the length,
+    /// the `Content-Length` or `Content-Range` header. If the client cannot find the length,
     /// this field is `None`.
     pub content_length: Option<u64>,
+    /// Size of the complete blob, if known. For a 206 response this is the
+    /// total from `Content-Range`, which can exceed the requested range.
+    pub total_size: Option<u64>,
     /// The digest header value if the upstream registry sent a `Digest` header. This should be used
     /// (in addition to the layer digest) for validation when using partial requests as the library
     /// can't validate against the full response.
@@ -303,6 +309,10 @@ impl Client {
     /// from the layer) to verify the blob once all the bytes have been downloaded. Failure to do
     /// this means your content will not be verified.
     ///
+    /// A partial response must start at `offset` and fit within the requested
+    /// interval. Compare [`SizedStream::total_size`] with the expected blob size
+    /// when resuming a download.
+    ///
     /// Returns [`BlobResponse`] which indicates if the response was a full or partial response.
     pub async fn pull_blob_stream_partial(
         &self,
@@ -320,9 +330,14 @@ impl Client {
             StatusCode::OK => Ok(BlobResponse::Full(stream_from_response(
                 response, layer, true,
             )?)),
-            StatusCode::PARTIAL_CONTENT => Ok(BlobResponse::Partial(stream_from_response(
-                response, layer, false,
-            )?)),
+            StatusCode::PARTIAL_CONTENT => {
+                let (len, total) = checked_range(&response, offset, length)
+                    .ok_or(OciDistributionError::InvalidContentRange)?;
+                let mut stream = stream_from_response(response, layer, false)?;
+                stream.content_length = Some(len);
+                stream.total_size = total;
+                Ok(BlobResponse::Partial(stream))
+            }
             // An alternate storage server does not have to implement the OCI spec.
             status => Err(OciDistributionError::GenericError(Some(format!(
                 "Expected HTTP 200 or 206 for a blob range request, got {status}"
@@ -342,7 +357,10 @@ impl Client {
         let layer = layer.as_layer_descriptor();
         let range = match (offset, length) {
             (Some(offset), Some(length)) => {
-                let end = (offset + length).saturating_sub(1);
+                let end = length
+                    .checked_sub(1)
+                    .and_then(|n| offset.checked_add(n))
+                    .ok_or(OciDistributionError::InvalidContentRange)?;
                 Some(format!("bytes={offset}-{end}"))
             }
             (Some(offset), None) => Some(format!("bytes={offset}-")),
@@ -391,8 +409,45 @@ impl Client {
             }
         }
 
+        if offset.is_none() && response.status() == StatusCode::PARTIAL_CONTENT {
+            return Err(OciDistributionError::InvalidContentRange);
+        }
         validate_blob_response(response, &registry_url, &registry_uri, alternate.as_ref()).await
     }
+}
+
+/// A registry can cap a range. Its first byte must still match the request.
+fn checked_range(
+    response: &transport::Response,
+    offset: u64,
+    length: Option<u64>,
+) -> Option<(u64, Option<u64>)> {
+    let headers = response.headers();
+    let value = headers.get(CONTENT_RANGE)?.to_str().ok()?;
+    let (unit, range) = value.split_once(' ')?;
+    let (span, total) = range.split_once('/')?;
+    let (start, last) = span.split_once('-')?;
+    if !unit.eq_ignore_ascii_case("bytes") || start.parse::<u64>().ok()? != offset {
+        return None;
+    }
+    let last = last.parse::<u64>().ok()?;
+    let len = last.checked_sub(offset)?.checked_add(1)?;
+    let total = match total {
+        "*" => None,
+        n => Some(n.parse::<u64>().ok()?),
+    };
+    if total.is_some_and(|size| last >= size)
+        || length.is_some_and(|limit| len > limit)
+        || (headers.contains_key(CONTENT_LENGTH) && content_length_header(headers) != Some(len))
+        || response
+            .body()
+            .size_hint()
+            .exact()
+            .is_some_and(|n| n != len)
+    {
+        return None;
+    }
+    Some((len, total))
 }
 
 /// Returns a successful blob response or builds an error based on its source.
@@ -504,6 +559,7 @@ fn stream_from_response(
         Box::pin(stream)
     };
     Ok(SizedStream {
+        total_size: content_length,
         content_length,
         digest_header_value: header_digest,
         stream,
