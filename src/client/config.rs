@@ -214,13 +214,15 @@ impl ClientConfig {
     }
 
     /// Returns the parsed token URL if this registry can use its origin.
-    pub(super) fn token_realm(&self, registry: &str, realm: &str) -> Result<Url> {
+    /// Use the same check for login probes before sending credentials to
+    /// a bearer challenge's token endpoint.
+    pub fn token_realm(&self, registry: &str, realm: &str) -> Result<Url> {
         let rejected = || OciDistributionError::UntrustedTokenRealm {
             registry: registry.to_owned(),
         };
         // Require an explicit authority; the URL parser also accepts and repairs
         // forms such as `https:example.com` and `https:///example.com`.
-        let (_, authority_and_path) = realm.split_once("://").ok_or_else(&rejected)?;
+        let (_, authority_and_path) = realm.split_once("://").ok_or_else(rejected)?;
         let authority = authority_and_path
             .split(['/', '?', '#'])
             .next()
