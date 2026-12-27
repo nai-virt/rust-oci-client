@@ -78,6 +78,10 @@ pub struct ClientConfig {
     /// Use monolithic push for pushing blobs. Defaults to false
     pub use_monolithic_push: bool,
 
+    /// Retries per buffered PATCH after transient failures. Requires a Tokio
+    /// timer. Defaults to zero. A retry never reads the input stream again.
+    pub max_push_chunk_retries: u8,
+
     /// Use only the provided certificate roots.
     ///
     /// This option disables any native or built-in roots, and **only** uses
@@ -162,6 +166,7 @@ impl Default for ClientConfig {
             accept_invalid_hostnames: false,
             accept_invalid_certificates: false,
             use_monolithic_push: false,
+            max_push_chunk_retries: 0,
             tls_certs_only: Vec::new(),
             extra_root_certificates: Vec::new(),
             platform_resolver: Some(Box::new(current_platform_resolver)),

@@ -1,10 +1,10 @@
 //! Monolithic and chunked uploads and blob mounts (`/v2/<name>/blobs/uploads/`).
 
-use std::pin::pin;
+use std::{pin::pin, time::Duration};
 
 use futures_util::{Stream, StreamExt};
 use http::{
-    header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE},
+    header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE, RETRY_AFTER},
     Method, StatusCode,
 };
 use sha2::Digest as _;
@@ -377,36 +377,81 @@ impl Client {
             return Err(OciDistributionError::PushNoDataError);
         };
 
-        let chunk_size = blob_chunk.len();
-        let end_range_inclusive = range_start + chunk_size - 1;
-        let content_range = format!("{range_start}-{end_range_inclusive}");
+        let end = range_start.checked_add(blob_chunk.len()).ok_or_else(|| {
+            OciDistributionError::GenericError(Some("Blob offset overflow".into()))
+        })?;
+        let mut url = location.to_owned();
+        let mut offset = range_start;
+        let mut retries = 0;
+        while offset < end {
+            let response = self
+                .request(Method::PATCH, &url)?
+                .apply_auth(image, RegistryOperation::Push)
+                .await?
+                .header(CONTENT_RANGE, format!("{offset}-{}", end - 1))
+                .header(CONTENT_LENGTH, end - offset)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .body(blob_chunk.slice(offset - range_start..))
+                .send()
+                .await;
 
-        debug!(
-            ?range_start,
-            ?end_range_inclusive,
-            chunk_size,
-            ?location,
-            ?content_range,
-            "Pushing chunk"
-        );
+            let status = response.as_ref().ok().map(|r| r.status().as_u16());
+            let transient = matches!(status, Some(408 | 416 | 429 | 500 | 502 | 503 | 504))
+                || matches!(
+                    response,
+                    Err(OciDistributionError::RequestError(_)
+                        | OciDistributionError::TransportError(_))
+                );
+            let delay = response
+                .as_ref()
+                .ok()
+                .and_then(|r| r.headers().get(RETRY_AFTER))
+                .and_then(|h| h.to_str().ok()?.parse::<u64>().ok())
+                .unwrap_or(0);
+            // Respect a longer Retry-After by returning the error to the caller.
+            if !transient || retries == self.config.max_push_chunk_retries || delay > 60 {
+                url = self
+                    .extract_location_header(image, response?, &url, &StatusCode::ACCEPTED)
+                    .await?;
+                break;
+            }
+            drop(response);
+            tokio::time::sleep(Duration::from_secs(delay.max(1 << retries.min(5)))).await;
+            retries += 1;
 
-        let res = self
-            .request(Method::PATCH, location)?
-            .apply_auth(image, RegistryOperation::Push)
-            .await?
-            .header(CONTENT_RANGE, content_range)
-            .header(CONTENT_LENGTH, chunk_size)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .body(blob_chunk)
-            .send()
-            .await?;
-
-        // Returns location for next chunk and the start byte for the next range
-        Ok((
-            self.extract_location_header(image, res, location, &StatusCode::ACCEPTED)
-                .await?,
-            end_range_inclusive + 1,
-        ))
+            // A lost response can mean the registry already stored some or all
+            // of the chunk. Never advance outside the bytes we still hold.
+            let state = self
+                .request(Method::GET, &url)?
+                .apply_auth(image, RegistryOperation::Push)
+                .await?
+                .send()
+                .await?;
+            if matches!(status, Some(429 | 503))
+                && matches!(state.status().as_u16(), 404 | 405 | 501)
+            {
+                // A registry that explicitly refused the request may lack a status endpoint.
+                continue;
+            }
+            let range = state.headers().get(RANGE).cloned();
+            url = self
+                .extract_location_header(image, state, &url, &StatusCode::NO_CONTENT)
+                .await?;
+            let next = match range {
+                None => 0,
+                Some(value) => value
+                    .to_str()?
+                    .strip_prefix("0-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or(OciDistributionError::InvalidContentRange)?,
+            };
+            if !(offset..=end).contains(&next) {
+                return Err(OciDistributionError::InvalidContentRange);
+            }
+            offset = next;
+        }
+        Ok((url, end))
     }
 
     /// Opens an upload and sends `stream` as a series of PATCH requests.
