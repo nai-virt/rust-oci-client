@@ -57,11 +57,12 @@ pub struct ClientConfig {
     /// Which protocol the client should use
     pub protocol: ClientProtocol,
 
-    /// Extra HTTPS origins that can receive credentials for a registry.
-    /// An origin is the URL scheme, host, and port.
+    /// Extra origins (`http` or `https`) that can receive credentials for a registry.
+    /// An origin is the URL scheme, host, and port, matched exactly.
     ///
     /// Use [`Reference::resolve_registry`] to get the key. For each service,
-    /// enter only its origin, for example `https://auth.example.com:8443`.
+    /// enter only its origin, for example `https://auth.example.com:8443` or
+    /// an intranet token server such as `http://auth.internal.example`.
     /// Only add services that you trust with the registry credentials.
     ///
     /// The registry origin does not need an entry. Docker Hub can also use
@@ -262,7 +263,7 @@ impl ClientConfig {
             .get(registry)
             .is_some_and(|origins| {
                 origins.iter().any(|url| {
-                    url.scheme() == "https"
+                    matches!(url.scheme(), "http" | "https")
                         && url.origin() == origin
                         && url.path() == "/"
                         && url.query().is_none()
@@ -271,7 +272,7 @@ impl ClientConfig {
                         && url.password().is_none()
                 })
             });
-        if realm.scheme() == "https" && (docker_hub || explicitly_trusted) {
+        if (realm.scheme() == "https" && docker_hub) || explicitly_trusted {
             return Ok(realm);
         }
         Err(rejected())

@@ -315,3 +315,32 @@ fn blob_url_generation_uses_http_if_on_exception_list() {
         c.to_v2_blob_url(&reference, reference.digest().unwrap())
     );
 }
+
+#[test]
+fn explicitly_trusted_http_token_origin_uses_exact_scheme_and_origin() {
+    let config = ClientConfig {
+        trusted_token_origins: HashMap::from([(
+            "hub.corp.example".into(),
+            vec!["http://auth.corp.example".parse().unwrap()],
+        )]),
+        ..Default::default()
+    };
+    for (registry, realm, allowed) in [
+        // Exact explicitly trusted HTTP origin is allowed even for an HTTPS registry.
+        ("hub.corp.example", "http://auth.corp.example/v1/token", true),
+        // Scheme must match exactly: trusting http:// does not implicitly trust https:// or vice versa.
+        ("hub.corp.example", "https://auth.corp.example/v1/token", false),
+        // Port must match exactly.
+        ("hub.corp.example", "http://auth.corp.example:8080/v1/token", false),
+        // Scoped strictly to the configured registry.
+        ("other.corp.example", "http://auth.corp.example/v1/token", false),
+        // Docker Hub still requires HTTPS.
+        ("registry-1.docker.io", "http://auth.docker.io/token", false),
+    ] {
+        assert_eq!(
+            config.token_realm(registry, realm).is_ok(),
+            allowed,
+            "{registry}: {realm}"
+        );
+    }
+}
