@@ -449,49 +449,27 @@ async fn test_push_stream_chunked_empty_stream(#[case] kind: ClientKind) {
     assert!(matches!(err, OciDistributionError::PushNoDataError));
 }
 
-#[rstest]
-#[case::partial(Some("0-2"), Some("3-5"), true)]
-#[case::complete(Some("0-5"), None, true)]
-#[case::empty(None, Some("0-5"), true)]
-#[case::past_end(Some("0-6"), None, false)]
-#[case::malformed(Some("0-x"), None, false)]
 #[tokio::test(start_paused = true)]
-async fn recover_patch(
-    #[case] stored: Option<&'static str>,
-    #[case] remaining: Option<&'static str>,
-    #[case] success: bool,
-) {
+async fn retry_replays_the_same_chunk_after_retry_after() {
     let start = tokio::time::Instant::now();
     let service = tower::service_fn(move |request: transport::Request| async move {
-        let mut reply = http::Response::builder().header(LOCATION, "/next");
-        match (request.method(), request.uri().path()) {
-            (&Method::PATCH, "/start") => {
-                assert_eq!(request.headers()["content-range"], "0-5");
-                reply = reply.status(503).header("retry-after", "3");
-            }
-            (&Method::GET, "/start") => {
-                assert_eq!(start.elapsed().as_secs(), 3);
-                reply = reply.status(204);
-                if let Some(range) = stored {
-                    reply = reply.header("range", range);
-                }
-            }
-            (&Method::PATCH, "/next") => {
-                assert_eq!(request.headers()["content-range"], remaining.unwrap());
-                let data = transport::collect(request.into_body()).await.unwrap();
-                assert_eq!(
-                    data,
-                    if stored.is_some() {
-                        &b"def"[..]
-                    } else {
-                        &b"abcdef"[..]
-                    }
-                );
-                reply = reply.status(202);
-            }
-            _ => panic!("unexpected request"),
-        }
-        Ok::<_, Infallible>(reply.body(transport::Body::empty()).unwrap())
+        assert_eq!(request.method(), Method::PATCH);
+        assert_eq!(request.uri().path(), "/start");
+        assert_eq!(request.headers()["content-range"], "10-15");
+        assert_eq!(
+            transport::collect(request.into_body()).await.unwrap(),
+            "abcdef"
+        );
+        let response = match start.elapsed().as_secs() {
+            0 => http::Response::builder()
+                .status(503)
+                .header("retry-after", "3"),
+            3 => http::Response::builder()
+                .status(202)
+                .header(LOCATION, "/next"),
+            _ => panic!("unexpected retry delay"),
+        };
+        Ok::<_, Infallible>(response.body(transport::Body::empty()).unwrap())
     });
     let client = Client::new_with_transport(
         ClientConfig {
@@ -506,35 +484,26 @@ async fn recover_patch(
             "https://registry.example/start",
             &image,
             Bytes::from_static(b"abcdef"),
-            0,
+            10,
         )
-        .await;
-    if success {
-        assert_eq!(result.unwrap(), ("https://registry.example/next".into(), 6));
-    } else {
-        assert!(matches!(
-            result,
-            Err(OciDistributionError::InvalidContentRange)
-        ));
-    }
+        .await
+        .unwrap();
+    assert_eq!(result, ("https://registry.example/next".into(), 16));
 }
 
 #[rstest]
 #[case::no_retries(0, 503, 0)]
 #[case::permanent(3, 403, 0)]
+#[case::offset_mismatch(3, 416, 0)]
 #[case::bounded(3, 503, 7)]
 #[tokio::test(start_paused = true)]
 async fn patch_retry_budget(#[case] budget: u8, #[case] code: u16, #[case] elapsed: u64) {
     let start = tokio::time::Instant::now();
     let service = tower::service_fn(move |request: transport::Request| async move {
-        let status = match *request.method() {
-            Method::PATCH => code,
-            Method::GET => 405,
-            _ => panic!("unexpected request"),
-        };
+        assert_eq!(request.method(), Method::PATCH);
         Ok::<_, Infallible>(
             http::Response::builder()
-                .status(status)
+                .status(code)
                 .body(transport::Body::empty())
                 .unwrap(),
         )
