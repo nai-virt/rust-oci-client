@@ -38,7 +38,11 @@ fn token_realm_trust_is_scoped_to_the_registry_and_uses_exact_origins() {
         protocol: ClientProtocol::HttpsExcept(vec!["local.example:5000".into()]),
         trusted_token_origins: HashMap::from([(
             "registry.example".into(),
-            vec!["https://accounts.example:8443".parse().unwrap()],
+            vec![
+                "https://accounts.example:8443".parse().unwrap(),
+                "http://auth.internal".parse().unwrap(),
+                "http://invalid.example/token".parse().unwrap(),
+            ],
         )]),
         ..Default::default()
     };
@@ -50,6 +54,12 @@ fn token_realm_trust_is_scoped_to_the_registry_and_uses_exact_origins() {
             true,
         ),
         ("registry-1.docker.io", "https://auth.docker.io/token", true),
+        ("index.docker.io", "http://auth.docker.io/token", false),
+        (
+            "registry-1.docker.io",
+            "http://auth.docker.io:443/token",
+            false,
+        ),
         ("index.docker.io:444", "https://auth.docker.io/token", false),
         ("registry.example", "https://auth.docker.io/token", false),
         (
@@ -63,6 +73,19 @@ fn token_realm_trust_is_scoped_to_the_registry_and_uses_exact_origins() {
             true,
         ),
         ("registry.example", "https://accounts.example/token", false),
+        (
+            "registry.example",
+            "http://accounts.example:8443/token",
+            false,
+        ),
+        ("registry.example", "http://auth.internal/v1/token", true),
+        ("registry.example", "http://auth.internal:80/token", true),
+        ("registry.example", "https://auth.internal/token", false),
+        ("registry.example", "http://auth.internal:8080/token", false),
+        ("registry.example", "http://other.internal/token", false),
+        ("registry.example", "http://invalid.example/token", false),
+        ("other.example", "http://auth.internal/token", false),
+        ("registry.example:5000", "http://auth.internal/token", false),
         (
             "other.example",
             "https://accounts.example:8443/token",

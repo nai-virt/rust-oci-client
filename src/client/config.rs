@@ -57,12 +57,16 @@ pub struct ClientConfig {
     /// Which protocol the client should use
     pub protocol: ClientProtocol,
 
-    /// Extra HTTPS origins that can receive credentials for a registry.
-    /// An origin is the URL scheme, host, and port.
+    /// Extra origins (`http` or `https`) that can receive credentials for a registry.
+    /// An origin is the URL scheme, host, and port, matched exactly.
     ///
     /// Use [`Reference::resolve_registry`] to get the key. For each service,
-    /// enter only its origin, for example `https://auth.example.com:8443`.
+    /// enter only its origin, for example `https://auth.example.com:8443` or
+    /// an intranet token server such as `http://auth.internal.example`.
     /// Only add services that you trust with the registry credentials.
+    ///
+    /// **Warning:** An explicit HTTP origin allows credentials and tokens to
+    /// travel in cleartext, even when the registry itself uses HTTPS.
     ///
     /// The registry origin does not need an entry. Docker Hub can also use
     /// `https://auth.docker.io` without an entry.
@@ -255,6 +259,7 @@ impl ClientConfig {
                 registry_url.host_str(),
                 Some("index.docker.io" | "registry-1.docker.io")
             )
+            && realm.scheme() == "https"
             && realm.host_str() == Some("auth.docker.io")
             && realm.port_or_known_default() == Some(443);
         let explicitly_trusted = self
@@ -262,7 +267,7 @@ impl ClientConfig {
             .get(registry)
             .is_some_and(|origins| {
                 origins.iter().any(|url| {
-                    url.scheme() == "https"
+                    matches!(url.scheme(), "http" | "https")
                         && url.origin() == origin
                         && url.path() == "/"
                         && url.query().is_none()
@@ -271,7 +276,7 @@ impl ClientConfig {
                         && url.password().is_none()
                 })
             });
-        if realm.scheme() == "https" && (docker_hub || explicitly_trusted) {
+        if docker_hub || explicitly_trusted {
             return Ok(realm);
         }
         Err(rejected())
