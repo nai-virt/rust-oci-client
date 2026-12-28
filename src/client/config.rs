@@ -65,6 +65,9 @@ pub struct ClientConfig {
     /// an intranet token server such as `http://auth.internal.example`.
     /// Only add services that you trust with the registry credentials.
     ///
+    /// **Warning:** An explicit HTTP origin allows credentials and tokens to
+    /// travel in cleartext, even when the registry itself uses HTTPS.
+    ///
     /// The registry origin does not need an entry. Docker Hub can also use
     /// `https://auth.docker.io` without an entry.
     pub trusted_token_origins: HashMap<String, Vec<Url>>,
@@ -256,6 +259,7 @@ impl ClientConfig {
                 registry_url.host_str(),
                 Some("index.docker.io" | "registry-1.docker.io")
             )
+            && realm.scheme() == "https"
             && realm.host_str() == Some("auth.docker.io")
             && realm.port_or_known_default() == Some(443);
         let explicitly_trusted = self
@@ -272,7 +276,7 @@ impl ClientConfig {
                         && url.password().is_none()
                 })
             });
-        if (realm.scheme() == "https" && docker_hub) || explicitly_trusted {
+        if docker_hub || explicitly_trusted {
             return Ok(realm);
         }
         Err(rejected())

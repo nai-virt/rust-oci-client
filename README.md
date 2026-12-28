@@ -73,10 +73,19 @@ ignores them. The client uses all the other fields, for example `protocol` and
 The client accepts token URLs on the registry's origin. An origin is the URL
 scheme, host, and port. Docker Hub can also use `https://auth.docker.io`.
 
-If your registry uses a different token service, add its HTTPS origin to
+If your registry uses a different token service, add its origin to
 `ClientConfig::trusted_token_origins`. Use the address from
 `Reference::resolve_registry()` as the key. Only add token services that you
-trust to receive that registry's credentials.
+trust to receive that registry's credentials. Use the origin alone, without
+a token path, query, user information, or fragment.
+
+Prefer HTTPS. To opt in to a separate HTTP token service, explicitly list
+its HTTP origin, for example `http://auth.internal.example:8080`. This entry
+applies only to the configured registry and that exact scheme, host, and
+effective port. The built-in Docker Hub exception covers HTTPS only.
+
+**Warning:** HTTP exposes credentials and tokens in cleartext, even when the
+registry itself uses HTTPS.
 
 ## Blocking client
 
